@@ -50,7 +50,10 @@ function setView(){
  before.hidden=!before.hasAttribute('src')||(mode==='after'&&hasAfter);
  after.hidden=!hasAfter||mode==='before';
  after.style.clipPath=mode==='split'?'inset(0 0 0 '+$('divider').value+'%)':'none';
- layers.style.transform='translate('+currentPan[0]+'px,'+currentPan[1]+'px) scale('+Number($('zoom').value)/100+')';
+ const scale=Number($('zoom').value)/100;
+ if(scale<=1)currentPan=[0,0];
+ $('canvas').classList.toggle('is-zoomed',scale>1);
+ layers.style.transform='translate('+currentPan[0]+'px,'+currentPan[1]+'px) scale('+scale+')';
  $('empty').hidden=before.hasAttribute('src')||hasAfter;
 }
 function histogram(values){
@@ -277,6 +280,41 @@ async function navigate(next){
 $('nav').addEventListener('click',e=>{if(e.target.dataset.page)navigate(e.target.dataset.page).catch(showError);});
 bind('after',renderedHistogram,'load');bind('refresh',refresh);bind('analyze',prepare);bind('stopAnalysis',()=>api('/api/cancel',{id:activeJob?.id}));
 bind('fit',fit);for(const id of ['zoom','divider','compare'])bind(id,setView,'input');
+const previewResize=$('previewResize');
+const previewCanvas=$('canvas');
+const previewHeight=()=>Math.round(previewCanvas.getBoundingClientRect().height);
+function resizePreview(height){
+ const min=Number(previewResize.getAttribute('aria-valuemin'));
+ const max=Number(previewResize.getAttribute('aria-valuemax'));
+ previewCanvas.style.setProperty('--preview-height',Math.min(max,Math.max(min,Math.round(height)))+'px');
+}
+new ResizeObserver(()=>{
+ if(!previewHeight())return;
+ previewResize.setAttribute('aria-valuenow',previewHeight());
+ previewResize.setAttribute('aria-valuetext',previewHeight()+' 像素');
+}).observe(previewCanvas);
+let previewDrag;
+previewResize.addEventListener('pointerdown',event=>{
+ if(event.button!==0||previewDrag)return;
+ previewResize.focus({preventScroll:true});
+ previewResize.setPointerCapture(event.pointerId);
+ previewDrag={id:event.pointerId,y:event.clientY,height:previewHeight()};
+ document.body.classList.add('resizing-preview');
+ event.preventDefault();
+});
+previewResize.addEventListener('pointermove',event=>{
+ if(previewDrag?.id===event.pointerId)resizePreview(previewDrag.height+event.clientY-previewDrag.y);
+});
+previewResize.addEventListener('lostpointercapture',event=>{
+ if(previewDrag?.id!==event.pointerId)return;
+ previewDrag=null;
+ document.body.classList.remove('resizing-preview');
+});
+previewResize.addEventListener('keydown',event=>{
+ if(event.key!=='ArrowUp'&&event.key!=='ArrowDown')return;
+ resizePreview(previewHeight()+(event.key==='ArrowUp'?-24:24));
+ event.preventDefault();
+});
 bind('strength',()=>{$('strengthValue').value=$('strength').value+'%';},'input');
 bind('localRef',e=>loadReferenceFile(e.target.files[0]),'change');
 bind('catalogRef',()=>{referenceLocal=null;chosenStyle=null;$('localRef').value='';},'input');

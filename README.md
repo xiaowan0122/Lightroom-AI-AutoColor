@@ -4,8 +4,9 @@ Lightroom Classic 的 Windows 调色助手。支持按自然语言生成单张�
 
 ## 下载和使用
 
-在仓库的 Releases 页面打开 `v1.0.0`，下载 Windows x64 便携 ZIP 和 `SHA256SUMS.txt`。完整解压后启动 `Lightroom-AI-AutoColor.exe`。参阅[中文使用说明](packaging/使用说明.md)和[连接工作区指南](docs/连接与构建.md)。
+在仓库的 Releases 页面打开 `v1.0.1`，下载 Windows x64 便携 ZIP 和 `SHA256SUMS.txt`。完整解压后启动 `Lightroom-AI-AutoColor.exe`。参阅[中文使用说明](packaging/使用说明.md)和[连接工作区指南](docs/连接与构建.md)。
 
+本版本预览保持照片比例，可拖动预览框调整高度。放大后可以平移，「适应窗口」可回到完整画面。详见[更新日志](CHANGELOG.md)。
 
 ## 开发
 
@@ -24,5 +25,4 @@ node --test 'tests/*.test.mjs'
 - `.github/` 测试工作流与 Issue 模板
 
 批量写入、参考图写入、XMP 应用和自动蒙版仍有验收限制。详见[软件功能与已知问题](packaging/软件功能与已知问题.md)。
-
 

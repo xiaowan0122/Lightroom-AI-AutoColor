@@ -1,7 +1,7 @@
 ﻿param([string]$Output)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
-if(!$Output){$Output=Join-Path $root 'release/V1.0.0'}
+if(!$Output){$Output=Join-Path $root 'release/V1.0.1'}
 $Output=[IO.Path]::GetFullPath($Output)
 $releaseRoot=[IO.Path]::GetFullPath((Join-Path $root 'release'))
 if(!$Output.StartsWith($releaseRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw '输出必须在项目 release 目录下'}
@@ -74,7 +74,7 @@ $exe=Join-Path $stage 'Lightroom-AI-AutoColor.exe'
 & $csc '/nologo' '/codepage:65001' '/target:winexe' '/platform:x64' '/optimize+' "/win32icon:$icon" "/out:$exe" '/reference:System.Windows.Forms.dll' '/reference:System.Drawing.dll' (Join-Path $root 'packaging/Launcher.cs')
 if($LASTEXITCODE -ne 0){throw 'Windows EXE 编译失败'}
 Get-ChildItem -LiteralPath (Join-Path $root 'packaging') -Filter '*.md' -File | Copy-Item -Destination $stage
-$archive=Join-Path $Output 'Lightroom-AI-AutoColor-V1.0.0-Portable-x64.zip'
+$archive=Join-Path $Output 'Lightroom-AI-AutoColor-V1.0.1-Portable-x64.zip'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
 Move-Item -LiteralPath $stage -Destination $target

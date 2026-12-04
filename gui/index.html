@@ -12,6 +12,7 @@
 <main><section id="viewer"><div class="title"><div><h1 id="pageTitle">单张智能调色</h1><p id="photoInfo">等待 Lightroom 返回选图</p></div><button id="fit">适应窗口</button></div>
 <div id="film" class="film" aria-label="已选择照片"></div>
 <div id="canvas" class="canvas" tabindex="0" aria-label="照片预览，可拖动平移"><div id="layers"><img id="before" alt="Lightroom 调色前预览" hidden><img id="after" alt="Lightroom 调色后预览" hidden></div><p id="empty">在 Lightroom 中选中照片</p></div>
+<div id="previewResize" class="previewResize" role="separator" aria-label="调整照片预览高度" aria-controls="canvas" aria-orientation="horizontal" aria-valuemin="220" aria-valuemax="1600" tabindex="0"><span aria-hidden="true">↕ 拖动调整高度</span></div>
 <div class="controls"><label>显示 <select id="compare"><option value="before">调色前</option><option value="after">调色后</option><option value="split">滑动对比</option><option value="side">并排</option></select></label>
 <label>对比分隔 <input id="divider" type="range" min="0" max="100" value="50"></label><label>缩放 <input id="zoom" type="range" min="100" max="300" value="100"></label></div>
 <div class="exif" id="exif"></div><canvas id="histogram" width="620" height="96" aria-label="亮度直方图"></canvas>

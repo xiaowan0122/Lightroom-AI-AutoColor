@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Lightroom AI Auto Color")]
 [assembly: System.Reflection.AssemblyProduct("Lightroom AI Auto Color")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 
 internal static class Launcher {
     [STAThread]
@@ -71,7 +71,7 @@ internal static class Launcher {
 
     private static void ShowController(Process child, string url, string data) {
         Application.EnableVisualStyles();
-        using (var form = new Form { Text = "AI光影调色助手 V1.0.0", Width = 455, Height = 210, StartPosition = FormStartPosition.CenterScreen }) {
+        using (var form = new Form { Text = "AI光影调色助手 V1.0.1", Width = 455, Height = 210, StartPosition = FormStartPosition.CenterScreen }) {
             var icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             if (icon != null) form.Icon = icon;
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16) };
