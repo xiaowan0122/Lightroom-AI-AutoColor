@@ -1,0 +1,20 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema",
+ "title":"Lightroom AI 调色方案",
+ "type":"object","additionalProperties":false,
+ "required":["operation_id","photo_id","scene","lighting_analysis","user_intent","style","strength","parameter_mode","original_settings","target_settings","adjustment_reasons","mask_suggestions","warnings","confidence","context_fingerprint","identity","created_at"],
+ "properties":{
+  "operation_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{8,80}$"},
+  "photo_id":{"const":"2730"},"scene":{"type":"string","minLength":1},
+  "lighting_analysis":{"type":"object","required":["mode","scene","confidence"],"properties":{"mode":{"enum":["codex-vision","histogram-only"]},"scene":{"type":"string"},"confidence":{"type":"number","minimum":0,"maximum":1},"preview_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"visual_observations":{"type":"object"},"mask_suggestions":{"type":"array"},"warnings":{"type":"array","items":{"type":"string"}}}},
+  "user_intent":{"type":"string","minLength":1},"style":{"enum":["natural","autumn-gold","warm-cinema","bright-fresh","vintage-film","custom"]},
+  "strength":{"type":"number","minimum":0,"maximum":100},"parameter_mode":{"enum":["absolute","relative"]},
+  "original_settings":{"type":"object"},
+  "target_settings":{"type":"object","additionalProperties":{"oneOf":[{"type":"number"},{"type":"array","minItems":4,"maxItems":64,"items":{"type":"integer","minimum":0,"maximum":255}}]}},
+  "adjustment_reasons":{"type":"object","additionalProperties":{"type":"string","minLength":1}},
+  "mask_suggestions":{"type":"array"},"warnings":{"type":"array","items":{"type":"string"}},"confidence":{"type":"number","minimum":0,"maximum":1},
+  "context_fingerprint":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+  "identity":{"type":"object","additionalProperties":false,"required":["path","isVirtualCopy","masterPhotoId"],"properties":{"path":{"type":"string","minLength":1},"isVirtualCopy":{"const":true},"masterPhotoId":{"const":2571}}},
+  "created_at":{"type":"string","format":"date-time"}
+ }
+}

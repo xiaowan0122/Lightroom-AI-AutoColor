@@ -1,0 +1,37 @@
+
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI光影调色助手</title><link rel="stylesheet" href="/theme.css"><script type="module" src="/app.mjs"></script></head>
+<body><header><div class="brand"><span class="logo" aria-hidden="true">Lr</span><strong>Lightroom AI 调色助手</strong></div>
+<div class="statuses"><span id="lightroom">Lightroom · 检测中</span><span id="connection">MCP · 检测中</span><span id="identity">身份 · 待核验</span><span id="runtime">Codex · 检测中</span></div><button id="refresh" type="button">刷新选中照片</button></header>
+<div class="layout"><aside class="sidebar"><nav aria-label="工作区" id="nav">
+<button data-page="home">首页</button><button data-page="single">单张智能调色</button><button data-page="batch">批量智能调色</button>
+<button data-page="reference">参考图匹配</button><button data-page="library">个人风格库</button>
+<button data-page="history">任务及历史</button><button data-page="models">模型设置</button><button data-page="settings">软件设置</button>
+</nav><div class="asideNote">Lightroom Classic<br>本地工作区</div></aside>
+<main><section id="viewer"><div class="title"><div><h1 id="pageTitle">单张智能调色</h1><p id="photoInfo">等待 Lightroom 返回选图</p></div><button id="fit">适应窗口</button></div>
+<div id="film" class="film" aria-label="已选择照片"></div>
+<div id="canvas" class="canvas" tabindex="0" aria-label="照片预览，可拖动平移"><div id="layers"><img id="before" alt="Lightroom 调色前预览" hidden><img id="after" alt="Lightroom 调色后预览" hidden></div><p id="empty">在 Lightroom 中选中照片</p></div>
+<div class="controls"><label>显示 <select id="compare"><option value="before">调色前</option><option value="after">调色后</option><option value="split">滑动对比</option><option value="side">并排</option></select></label>
+<label>对比分隔 <input id="divider" type="range" min="0" max="100" value="50"></label><label>缩放 <input id="zoom" type="range" min="100" max="300" value="100"></label></div>
+<div class="exif" id="exif"></div><canvas id="histogram" width="620" height="96" aria-label="亮度直方图"></canvas>
+<section id="refPreview" hidden><h2>参考照片</h2><img id="refImage" alt="参考照片预览" hidden></section></section>
+<section id="secondary" hidden></section></main>
+<aside id="work" class="work"><h2>调色需求</h2><p id="task" class="task" role="status">等待连接</p>
+<label>描述你想要的效果<textarea id="intent" rows="4" maxlength="1200" placeholder="例如：保留逆光氛围，适当提亮人物阴影。"></textarea></label>
+<div class="row"><label>风格<select id="look"><option value="natural">自然真实</option><option value="autumn-gold">暖金秋色</option><option value="bright-fresh">明亮清新</option><option value="warm-cinema">暖色电影感</option><option value="vintage-film">复古胶片</option><option value="custom">自定义</option></select></label>
+<label>强度 <output id="strengthValue">60%</output><input id="strength" type="range" min="0" max="100" value="60"></label></div>
+<section id="refFields" hidden><label id="drop">拖放或选择本地 JPEG<input id="localRef" type="file" accept="image/jpeg"></label><label>Lightroom 参考 ID<input id="catalogRef" type="number" min="1"></label>
+<div class="row"><label>光影 %<input id="sLight" type="number" min="0" max="100" value="60"></label><label>色彩 %<input id="sColor" type="number" min="0" max="100" value="60"></label><label>质感 %<input id="sTexture" type="number" min="0" max="100" value="40"></label></div></section>
+<label class="check"><input id="consent" type="checkbox"> 允许本次将所选 JPEG 预览发送给所选模型服务分析</label>
+<div class="row"><button id="analyze" class="primary">开始分析</button><button id="stopAnalysis" disabled>取消分析</button><label class="upload">导入外部分析<input id="external" type="file" accept=".json,application/json"></label></div>
+<p class="small">自动蒙版关闭。XMP 和节省额度模式待实机验收。</p>
+<section id="analysisPanel" hidden><h2>光影分析</h2><p id="analysis"></p><div id="groups"></div><h2>显影参数</h2>
+<div class="tableWrap"><table><thead><tr><th>参数</th><th>调色前</th><th>建议</th><th>实际</th></tr></thead><tbody id="params"></tbody></table></div></section>
+<section id="actionPanel" hidden><p id="approval" class="small"></p><div class="row"><button data-action="apply" class="primary">应用调色</button><button id="pause">安全暂停</button><button data-action="resume">继续</button><button data-action="cancel-keep">取消并保留</button></div>
+<div class="row"><label>恢复范围<input id="scope" placeholder="空白为整批，或输入 ID / g1"></label><button data-action="recover">恢复</button><button data-action="cancel-restore">取消并恢复整批</button></div></section>
+<section id="reviewPanel" hidden><h2>调后视觉复查</h2><label>观察<textarea id="reviewNote" rows="2" placeholder="记录本张实际预览的光影、颜色或肤色。"></textarea></label>
+<label class="check"><input id="framing" type="checkbox">已核对两张预览构图一致</label>
+<label>微调绝对值（仅原计划键，最多两轮）<textarea id="refine" rows="2" placeholder='{"Shadows2012": 8}'></textarea></label>
+<div class="row"><button id="suggestRefine">AI 微调建议</button><button data-review="PASS">确认预览</button><button data-review="REFINE">继续微调</button><button data-review="FAIL">视觉失败并恢复</button></div></section>
+</aside></div></body></html>

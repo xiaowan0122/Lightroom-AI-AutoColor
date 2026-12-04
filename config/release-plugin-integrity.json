@@ -1,0 +1,8 @@
+{
+  "version": "0.27.0",
+  "files": {
+    "HandlerSnapshots.lua": "e4f81f321adcf9a965fede7eda26f91033287568c86a34ab36ae750c01567ed0",
+    "HandlerMaskCreate.lua": "c4083740d015c0de8bfb62e60e5b6c3bd0e091d8881f43ba5d47aea35539ef0f",
+    "HandlerMaskBatch.lua": "8e454bf346820d2e5b5ae10dbf13ace5ebaa507c7e71444256ef04cd3d0c9e64"
+  }
+}

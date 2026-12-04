@@ -1,0 +1,1738 @@
+diff --git a/HandlerMaskBatch.lua b/HandlerMaskBatch.lua
+index 0a42893..0112bd5 100644
+--- a/HandlerMaskBatch.lua
++++ b/HandlerMaskBatch.lua
+@@ -1,321 +1,329 @@
+-local LrApplication = import 'LrApplication'
+-local LrDate = import 'LrDate'
+-local LrTasks = import 'LrTasks'
+-
+-local AIMaskData = require 'AIMaskData'
+-local DevelopSession = require 'DevelopSession'
+-local GuardedMaskWrite = require 'GuardedMaskWrite'
+-local Log = require 'Log'
+-local MaskCreate = require 'HandlerMaskCreate'
+-local PhotoLookup = require 'PhotoLookup'
+-
+-local MaskBatchHandler = {}
+-
+-local TOOL_NAME = "create_mask_batch"
+-local MAX_BATCH_PHOTO_IDS = 200
+-local SERVER_LONG_RUNNING_TIMEOUT_SECONDS = 300
+-local LAST_STEP_AND_RESTORE_SECONDS = 70
+-local TIME_BUDGET_SECONDS = SERVER_LONG_RUNNING_TIMEOUT_SECONDS - LAST_STEP_AND_RESTORE_SECONDS
+-
+-local SAVED_ENTRY_TIMEOUT_SECONDS = 10
+-local SAVED_ENTRY_STABLE_READS = 3
+-local AI_COMPUTE_TIMEOUT_SECONDS = 15
+-local UPDATE_AI_SETTINGS_MINIMUM_VERSION = "Lightroom Classic 13.3"
+-
+-local CORRECTION_ID_FIELDS = { "CorrectionID", "CorrectionSyncID" }
+-local COMPONENT_ID_FIELDS = { "MaskID", "MaskSyncID" }
+-
+-local STATUS_CREATED = "created"
+-local STATUS_FAILED = "failed"
+-local STATUS_NOT_ATTEMPTED = "not_attempted"
+-local STATUS_PENDING = "pending"
+-
+-local running = false
+-
+-local function requirePhotoIdArray(value)
+-    if type(value) ~= "table" or #value == 0 then
+-        error("photo_ids is required and must be a non-empty array")
+-    end
+-    if #value > MAX_BATCH_PHOTO_IDS then
+-        error(string.format("photo_ids may hold at most %d ids", MAX_BATCH_PHOTO_IDS))
+-    end
+-    for _, id in ipairs(value) do
+-        local idType = type(id)
+-        if not ((idType == "string" and id ~= "") or idType == "number") then
+-            error("photo_ids must hold photo ids or file paths")
+-        end
+-    end
+-    return value
+-end
+-
+-local function requireRecomputeApi(photo)
+-    if type(photo.updateAISettings) ~= "function" then
+-        error(TOOL_NAME .. " needs " .. UPDATE_AI_SETTINGS_MINIMUM_VERSION .. " or later")
+-    end
+-end
+-
+-local function collectItems(catalog, photoIds)
+-    local items, missing, seen = {}, {}, {}
+-    for _, entry in ipairs(PhotoLookup.resolveMany(catalog, photoIds)) do
+-        if not entry.photo then
+-            missing[#missing + 1] = tostring(entry.id)
+-        elseif not seen[entry.photo] then
+-            seen[entry.photo] = true
+-            items[#items + 1] = {
+-                id = tostring(entry.photo.localIdentifier),
+-                photo = entry.photo,
+-                status = STATUS_PENDING,
+-            }
+-        end
+-    end
+-    return items, missing
+-end
+-
+-local function fail(item, reason)
+-    item.status = STATUS_FAILED
+-    item.reason = reason
+-end
+-
+-local function failUnsafePhotos(catalog, items)
+-    for _, item in ipairs(items) do
+-        local ok, err = LrTasks.pcall(GuardedMaskWrite.preflight, catalog, item.photo)
+-        if not ok then fail(item, tostring(err)) end
+-    end
+-end
+-
+-local function pendingItems(items)
+-    local pending = {}
+-    for _, item in ipairs(items) do
+-        if item.status == STATUS_PENDING then pending[#pending + 1] = item end
+-    end
+-    return pending
+-end
+-
+-local function createTemplateInDevelop(catalog, candidates, request, hasTimeLeft, report)
+-    local outcome = { alertPossible = false }
+-    DevelopSession.restoringView(TOOL_NAME, catalog, function(state)
+-        for _, item in ipairs(candidates) do
+-            if not hasTimeLeft() then return end
+-            report(item)
+-            local ok, result = LrTasks.pcall(function()
+-                DevelopSession.openPhoto(catalog, item.photo, state)
+-                return MaskCreate.createInDevelop(
+-                    catalog, item.photo, item.id, request.typeName, request.spec, request.values)
+-            end)
+-            if ok then
+-                outcome.template = item
+-                outcome.maskId = result.ID
+-                outcome.mask = result
+-                return
+-            end
+-            fail(item, tostring(result))
+-            if MaskCreate.isNothingFoundFailure(tostring(result)) then
+-                outcome.alertPossible = true
+-                return
+-            end
+-        end
+-    end)
+-    return outcome
+-end
+-
+-local function readSavedCorrection(catalog, photo, maskId)
+-    local previous, found
+-    local steadyReads = 0
+-    local ready = DevelopSession.waitFor(function()
+-        local _, correction = GuardedMaskWrite.findCorrection(GuardedMaskWrite.readEntries(catalog, photo), maskId)
+-        if correction and AIMaskData.correctionIsComputed(correction) and previous
+-            and #GuardedMaskWrite.compareEntries({ previous }, { correction }) == 0 then
+-            steadyReads = steadyReads + 1
+-        else
+-            steadyReads = 0
+-        end
+-        previous = correction
+-        found = correction
+-        return steadyReads >= SAVED_ENTRY_STABLE_READS
+-    end, SAVED_ENTRY_TIMEOUT_SECONDS)
+-    if ready then return found end
+-    return nil
+-end
+-
+-local function recomputableCopyOf(correction)
+-    local copy = GuardedMaskWrite.deepClone(correction)
+-    for _, key in ipairs(CORRECTION_ID_FIELDS) do copy[key] = nil end
+-    for _, component in ipairs(copy.CorrectionMasks) do
+-        for _, key in ipairs(COMPONENT_ID_FIELDS) do component[key] = nil end
+-    end
+-    return AIMaskData.withoutComputedData({ MaskGroupBasedCorrections = { copy } }).MaskGroupBasedCorrections[1]
+-end
+-
+-local function recomputeAISettings(catalog, photo)
+-    local ok, err
+-    catalog:withWriteAccessDo("Update AI Settings", function()
+-        ok, err = LrTasks.pcall(function() photo:updateAISettings() end)
+-    end)
+-    if not ok then error(tostring(err), 0) end
+-end
+-
+-local function removeAddedMask(catalog, photo, previous)
+-    return LrTasks.pcall(GuardedMaskWrite.apply, catalog, photo, {
+-        description = "Remove failed AI mask",
+-        build = function() return GuardedMaskWrite.deepClone(previous) end,
+-    })
+-end
+-
+-local function failureAfterCleanup(catalog, photo, previous, message)
+-    local removed = removeAddedMask(catalog, photo, previous)
+-    if removed then return message end
+-    return message .. "; the added mask could not be removed, check the photo's masks in Develop"
+-end
+-
+-local function computedMaskOnTarget(catalog, photo, template, request)
+-    local written = GuardedMaskWrite.apply(catalog, photo, {
+-        description = "Add " .. request.typeName .. " mask",
+-        build = function(entries)
+-            entries[#entries + 1] = GuardedMaskWrite.deepClone(template)
+-            return entries
+-        end,
+-    })
+-    local previous = written.previous
+-    local addedIndex = #previous + 1
+-
+-    local recomputed, recomputeError = LrTasks.pcall(recomputeAISettings, catalog, photo)
+-    if not recomputed then
+-        error(failureAfterCleanup(catalog, photo, previous, string.format(
+-            "Lightroom could not compute the %s mask: %s", request.typeName, tostring(recomputeError))), 0)
+-    end
+-
+-    local computed
+-    local ready = DevelopSession.waitFor(function()
+-        computed = GuardedMaskWrite.readEntries(catalog, photo)[addedIndex]
+-        return AIMaskData.correctionIsComputed(computed)
+-    end, AI_COMPUTE_TIMEOUT_SECONDS)
+-    if not ready then
+-        error(failureAfterCleanup(catalog, photo, previous, string.format(
+-            "Lightroom found no %s to select", request.typeName)), 0)
+-    end
+-    return computed
+-end
+-
+-local function addMasksToTargets(catalog, targets, template, request, hasTimeLeft, report)
+-    for _, item in ipairs(targets) do
+-        if hasTimeLeft() then
+-            report(item)
+-            local ok, result = LrTasks.pcall(computedMaskOnTarget, catalog, item.photo, template, request)
+-            if ok then
+-                item.status = STATUS_CREATED
+-                item.maskId = result.CorrectionID ~= nil and tostring(result.CorrectionID) or nil
+-            else
+-                fail(item, tostring(result))
+-            end
+-        end
+-    end
+-end
+-
+-local function describe(item)
+-    local entry = { photo_id = item.id, status = item.status, created = item.status == STATUS_CREATED }
+-    if item.maskId then entry.mask_id = item.maskId end
+-    if item.reason then entry.reason = item.reason end
+-    return entry
+-end
+-
+-local function summarize(items, outcome, request, startedAt, missing)
+-    local counts = { [STATUS_CREATED] = 0, [STATUS_FAILED] = 0, [STATUS_NOT_ATTEMPTED] = 0 }
+-    local results, remainingIds = {}, {}
+-    for _, item in ipairs(items) do
+-        if item.status == STATUS_PENDING then
+-            item.status = STATUS_NOT_ATTEMPTED
+-            item.reason = outcome.alertPossible
+-                and "stopped after Lightroom found nothing to select; click OK on its alert, then call again"
+-                or "not reached before the time budget ended; call again with remaining_ids"
+-        end
+-        if item.status == STATUS_NOT_ATTEMPTED then remainingIds[#remainingIds + 1] = item.id end
+-        counts[item.status] = counts[item.status] + 1
+-        results[#results + 1] = describe(item)
+-    end
+-
+-    local message
+-    if outcome.alertPossible then
+-        message = "Lightroom probably shows a \"No " .. request.typeName
+-            .. " detected\" alert: click OK in Lightroom before the next Develop call"
+-    end
+-    local response = {
+-        success = counts[STATUS_FAILED] == 0 and counts[STATUS_NOT_ATTEMPTED] == 0,
+-        complete = counts[STATUS_NOT_ATTEMPTED] == 0,
+-        created = counts[STATUS_CREATED],
+-        failed = counts[STATUS_FAILED],
+-        not_attempted = counts[STATUS_NOT_ATTEMPTED],
+-        results = results,
+-        missing = missing,
+-        remaining_ids = #remainingIds > 0 and remainingIds or nil,
+-        seconds = math.floor((LrDate.currentTime() - startedAt) * 10 + 0.5) / 10,
+-        message = message,
+-    }
+-    return response, counts
+-end
+-
+-local function runBatch(args, context)
+-    local photoIds = requirePhotoIdArray(args.photo_ids)
+-    local typeName, spec = MaskCreate.requireMaskType(args.type)
+-    local values = MaskCreate.validateAdjustments(args.adjustments)
+-    MaskCreate.requireCreateApi(TOOL_NAME)
+-    local request = { typeName = typeName, spec = spec, values = values }
+-
+-    local catalog = LrApplication.activeCatalog()
+-    local startedAt = LrDate.currentTime()
+-    local function hasTimeLeft()
+-        return not (context and context:isCanceled()) and LrDate.currentTime() - startedAt < TIME_BUDGET_SECONDS
+-    end
+-
+-    local items, missing = collectItems(catalog, photoIds)
+-    if #items > 0 then requireRecomputeApi(items[1].photo) end
+-    failUnsafePhotos(catalog, items)
+-    local lastReportedItem
+-    local function report(item)
+-        lastReportedItem = item
+-        if context then
+-            local done = 0
+-            for _, entry in ipairs(items) do if entry.status ~= STATUS_PENDING then done = done + 1 end end
+-            context:report(done, #items, item.photo:getFormattedMetadata("fileName") or item.id)
+-        end
+-    end
+-
+-    local outcome = { alertPossible = false }
+-    local candidates = pendingItems(items)
+-    if #candidates > 0 then
+-        DevelopSession.run(TOOL_NAME, catalog, false, function()
+-            outcome = createTemplateInDevelop(catalog, candidates, request, hasTimeLeft, report)
+-            if not outcome.template then return end
+-            outcome.template.status = STATUS_CREATED
+-            outcome.template.maskId = outcome.maskId
+-            local correction = readSavedCorrection(catalog, outcome.template.photo, outcome.maskId)
+-            local targets = pendingItems(items)
+-            if correction then
+-                addMasksToTargets(catalog, targets, recomputableCopyOf(correction), request, hasTimeLeft, report)
+-            else
+-                for _, item in ipairs(targets) do
+-                    fail(item, "Lightroom did not save the new mask on photo " .. outcome.template.id
+-                        .. ", so it could not be added here")
+-                end
+-            end
+-        end)
+-    end
+-
+-    if context and lastReportedItem then report(lastReportedItem) end
+-    local response, counts = summarize(items, outcome, request, startedAt, missing)
+-    Log.info(string.format("create_mask_batch %s: %d created, %d failed, %d not attempted (%d ids not found)",
+-        typeName, counts[STATUS_CREATED], counts[STATUS_FAILED], counts[STATUS_NOT_ATTEMPTED], #missing))
+-    return response
+-end
+-
+-function MaskBatchHandler.createMaskBatch(args, context)
+-    if running then
+-        error(TOOL_NAME .. " is already running; wait for it to finish, then call again")
+-    end
+-    running = true
+-    local ok, result = LrTasks.pcall(runBatch, args, context)
+-    running = false
+-    if not ok then error(result, 0) end
+-    return result
+-end
+-
+-return MaskBatchHandler
++local LrApplication = import 'LrApplication'
++local LrDate = import 'LrDate'
++local LrTasks = import 'LrTasks'
++
++local AIMaskData = require 'AIMaskData'
++local DevelopSession = require 'DevelopSession'
++local GuardedMaskWrite = require 'GuardedMaskWrite'
++local Log = require 'Log'
++local MaskCreate = require 'HandlerMaskCreate'
++local PhotoLookup = require 'PhotoLookup'
++
++local MaskBatchHandler = {}
++
++local TOOL_NAME = "create_mask_batch"
++local MAX_BATCH_PHOTO_IDS = 200
++local SERVER_LONG_RUNNING_TIMEOUT_SECONDS = 300
++local LAST_STEP_AND_RESTORE_SECONDS = 70
++local TIME_BUDGET_SECONDS = SERVER_LONG_RUNNING_TIMEOUT_SECONDS - LAST_STEP_AND_RESTORE_SECONDS
++
++local SAVED_ENTRY_TIMEOUT_SECONDS = 10
++local SAVED_ENTRY_STABLE_READS = 3
++local AI_COMPUTE_TIMEOUT_SECONDS = 15
++local UPDATE_AI_SETTINGS_MINIMUM_VERSION = "Lightroom Classic 13.3"
++
++local CORRECTION_ID_FIELDS = { "CorrectionID", "CorrectionSyncID" }
++local COMPONENT_ID_FIELDS = { "MaskID", "MaskSyncID" }
++
++local STATUS_CREATED = "created"
++local STATUS_FAILED = "failed"
++local STATUS_NOT_ATTEMPTED = "not_attempted"
++local STATUS_PENDING = "pending"
++
++local running = false
++
++local function requirePhotoIdArray(value)
++    if type(value) ~= "table" or #value == 0 then
++        error("photo_ids is required and must be a non-empty array")
++    end
++    if #value > MAX_BATCH_PHOTO_IDS then
++        error(string.format("photo_ids may hold at most %d ids", MAX_BATCH_PHOTO_IDS))
++    end
++    for _, id in ipairs(value) do
++        local idType = type(id)
++        if not ((idType == "string" and id ~= "") or idType == "number") then
++            error("photo_ids must hold photo ids or file paths")
++        end
++    end
++    return value
++end
++
++local function requireRecomputeApi(photo)
++    if type(photo.updateAISettings) ~= "function" then
++        error(TOOL_NAME .. " needs " .. UPDATE_AI_SETTINGS_MINIMUM_VERSION .. " or later")
++    end
++end
++
++local function collectItems(catalog, photoIds)
++    local items, missing, seen = {}, {}, {}
++    for _, entry in ipairs(PhotoLookup.resolveMany(catalog, photoIds)) do
++        if not entry.photo then
++            missing[#missing + 1] = tostring(entry.id)
++        elseif not seen[entry.photo] then
++            seen[entry.photo] = true
++            items[#items + 1] = {
++                id = tostring(entry.photo.localIdentifier),
++                photo = entry.photo,
++                status = STATUS_PENDING,
++            }
++        end
++    end
++    return items, missing
++end
++
++local function fail(item, reason)
++    item.status = STATUS_FAILED
++    item.reason = reason
++end
++
++local function failUnsafePhotos(catalog, items)
++    for _, item in ipairs(items) do
++        local ok, err = LrTasks.pcall(GuardedMaskWrite.preflight, catalog, item.photo)
++        if not ok then fail(item, tostring(err)) end
++    end
++end
++
++local function pendingItems(items)
++    local pending = {}
++    for _, item in ipairs(items) do
++        if item.status == STATUS_PENDING then pending[#pending + 1] = item end
++    end
++    return pending
++end
++
++local function createTemplateInDevelop(catalog, candidates, request, hasTimeLeft, report)
++    local outcome = { alertPossible = false }
++    DevelopSession.restoringView(TOOL_NAME, catalog, function(state)
++        for _, item in ipairs(candidates) do
++            if not hasTimeLeft() then return end
++            report(item)
++            local ok, result = LrTasks.pcall(function()
++                DevelopSession.openPhoto(catalog, item.photo, state)
++                return MaskCreate.createInDevelop(
++                    catalog, item.photo, item.id, request.typeName, request.spec, request.values)
++            end)
++            if ok then
++                outcome.template = item
++                outcome.maskId = result.ID
++                outcome.mask = result
++                return
++            end
++            fail(item, tostring(result))
++            if MaskCreate.isUnknownStateFailure(tostring(result)) then
++                outcome.unknownState = true
++                return
++            end
++            if MaskCreate.isNothingFoundFailure(tostring(result)) then
++                outcome.alertPossible = true
++                return
++            end
++        end
++    end)
++    return outcome
++end
++
++local function readSavedCorrection(catalog, photo, maskId)
++    local previous, found
++    local steadyReads = 0
++    local ready = DevelopSession.waitFor(function()
++        local _, correction = GuardedMaskWrite.findCorrection(GuardedMaskWrite.readEntries(catalog, photo), maskId)
++        if correction and AIMaskData.correctionIsComputed(correction) and previous
++            and #GuardedMaskWrite.compareEntries({ previous }, { correction }) == 0 then
++            steadyReads = steadyReads + 1
++        else
++            steadyReads = 0
++        end
++        previous = correction
++        found = correction
++        return steadyReads >= SAVED_ENTRY_STABLE_READS
++    end, SAVED_ENTRY_TIMEOUT_SECONDS)
++    if ready then return found end
++    return nil
++end
++
++local function recomputableCopyOf(correction)
++    local copy = GuardedMaskWrite.deepClone(correction)
++    for _, key in ipairs(CORRECTION_ID_FIELDS) do copy[key] = nil end
++    for _, component in ipairs(copy.CorrectionMasks) do
++        for _, key in ipairs(COMPONENT_ID_FIELDS) do component[key] = nil end
++    end
++    return AIMaskData.withoutComputedData({ MaskGroupBasedCorrections = { copy } }).MaskGroupBasedCorrections[1]
++end
++
++local function recomputeAISettings(catalog, photo)
++    local ok, err
++    catalog:withWriteAccessDo("Update AI Settings", function()
++        ok, err = LrTasks.pcall(function() photo:updateAISettings() end)
++    end)
++    if not ok then error(tostring(err), 0) end
++end
++
++local function removeAddedMask(catalog, photo, previous)
++    return LrTasks.pcall(GuardedMaskWrite.apply, catalog, photo, {
++        description = "Remove failed AI mask",
++        build = function() return GuardedMaskWrite.deepClone(previous) end,
++    })
++end
++
++local function failureAfterCleanup(catalog, photo, previous, message)
++    local removed = removeAddedMask(catalog, photo, previous)
++    if removed then return message end
++    return message .. "; the added mask could not be removed, check the photo's masks in Develop"
++end
++
++local function computedMaskOnTarget(catalog, photo, template, request)
++    local written = GuardedMaskWrite.apply(catalog, photo, {
++        description = "Add " .. request.typeName .. " mask",
++        build = function(entries)
++            entries[#entries + 1] = GuardedMaskWrite.deepClone(template)
++            return entries
++        end,
++    })
++    local previous = written.previous
++    local addedIndex = #previous + 1
++
++    local recomputed, recomputeError = LrTasks.pcall(recomputeAISettings, catalog, photo)
++    if not recomputed then
++        error(failureAfterCleanup(catalog, photo, previous, string.format(
++            "Lightroom could not compute the %s mask: %s", request.typeName, tostring(recomputeError))), 0)
++    end
++
++    local computed
++    local ready = DevelopSession.waitFor(function()
++        computed = GuardedMaskWrite.readEntries(catalog, photo)[addedIndex]
++        return AIMaskData.correctionIsComputed(computed)
++    end, AI_COMPUTE_TIMEOUT_SECONDS)
++    if not ready then
++        error(failureAfterCleanup(catalog, photo, previous, string.format(
++            "Lightroom found no %s to select", request.typeName)), 0)
++    end
++    return computed
++end
++
++local function addMasksToTargets(catalog, targets, template, request, hasTimeLeft, report)
++    for _, item in ipairs(targets) do
++        if hasTimeLeft() then
++            report(item)
++            local ok, result = LrTasks.pcall(computedMaskOnTarget, catalog, item.photo, template, request)
++            if ok then
++                item.status = STATUS_CREATED
++                item.maskId = result.CorrectionID ~= nil and tostring(result.CorrectionID) or nil
++            else
++                fail(item, tostring(result))
++            end
++        end
++    end
++end
++
++local function describe(item)
++    local entry = { photo_id = item.id, status = item.status, created = item.status == STATUS_CREATED }
++    if item.maskId then entry.mask_id = item.maskId end
++    if item.reason then entry.reason = item.reason end
++    return entry
++end
++
++local function summarize(items, outcome, request, startedAt, missing)
++    local counts = { [STATUS_CREATED] = 0, [STATUS_FAILED] = 0, [STATUS_NOT_ATTEMPTED] = 0 }
++    local results, remainingIds = {}, {}
++    for _, item in ipairs(items) do
++        if item.status == STATUS_PENDING then
++            item.status = STATUS_NOT_ATTEMPTED
++            item.reason = outcome.unknownState
++                and "stopped after an unknown mask creation state; reconcile it before further writes"
++                or outcome.alertPossible
++                and "stopped after Lightroom found nothing to select; click OK on its alert, then call again"
++                or "not reached before the time budget ended; call again with remaining_ids"
++        end
++        if item.status == STATUS_NOT_ATTEMPTED then remainingIds[#remainingIds + 1] = item.id end
++        counts[item.status] = counts[item.status] + 1
++        results[#results + 1] = describe(item)
++    end
++
++    local message
++    if outcome.unknownState then
++        message = "Mask creation state is unknown. Masks were retained; do not retry automatically."
++    elseif outcome.alertPossible then
++        message = "Lightroom probably shows a \"No " .. request.typeName
++            .. " detected\" alert: click OK in Lightroom before the next Develop call"
++    end
++    local response = {
++        success = counts[STATUS_FAILED] == 0 and counts[STATUS_NOT_ATTEMPTED] == 0,
++        complete = counts[STATUS_NOT_ATTEMPTED] == 0,
++        created = counts[STATUS_CREATED],
++        failed = counts[STATUS_FAILED],
++        not_attempted = counts[STATUS_NOT_ATTEMPTED],
++        results = results,
++        missing = missing,
++        remaining_ids = #remainingIds > 0 and remainingIds or nil,
++        seconds = math.floor((LrDate.currentTime() - startedAt) * 10 + 0.5) / 10,
++        message = message,
++    }
++    return response, counts
++end
++
++local function runBatch(args, context)
++    local photoIds = requirePhotoIdArray(args.photo_ids)
++    local typeName, spec = MaskCreate.requireMaskType(args.type)
++    local values = MaskCreate.validateAdjustments(args.adjustments)
++    MaskCreate.requireCreateApi(TOOL_NAME)
++    local request = { typeName = typeName, spec = spec, values = values }
++
++    local catalog = LrApplication.activeCatalog()
++    local startedAt = LrDate.currentTime()
++    local function hasTimeLeft()
++        return not (context and context:isCanceled()) and LrDate.currentTime() - startedAt < TIME_BUDGET_SECONDS
++    end
++
++    local items, missing = collectItems(catalog, photoIds)
++    if #items > 0 then requireRecomputeApi(items[1].photo) end
++    failUnsafePhotos(catalog, items)
++    local lastReportedItem
++    local function report(item)
++        lastReportedItem = item
++        if context then
++            local done = 0
++            for _, entry in ipairs(items) do if entry.status ~= STATUS_PENDING then done = done + 1 end end
++            context:report(done, #items, item.photo:getFormattedMetadata("fileName") or item.id)
++        end
++    end
++
++    local outcome = { alertPossible = false }
++    local candidates = pendingItems(items)
++    if #candidates > 0 then
++        DevelopSession.run(TOOL_NAME, catalog, false, function()
++            outcome = createTemplateInDevelop(catalog, candidates, request, hasTimeLeft, report)
++            if not outcome.template then return end
++            outcome.template.status = STATUS_CREATED
++            outcome.template.maskId = outcome.maskId
++            local correction = readSavedCorrection(catalog, outcome.template.photo, outcome.maskId)
++            local targets = pendingItems(items)
++            if correction then
++                addMasksToTargets(catalog, targets, recomputableCopyOf(correction), request, hasTimeLeft, report)
++            else
++                for _, item in ipairs(targets) do
++                    fail(item, "Lightroom did not save the new mask on photo " .. outcome.template.id
++                        .. ", so it could not be added here")
++                end
++            end
++        end)
++    end
++
++    if context and lastReportedItem then report(lastReportedItem) end
++    local response, counts = summarize(items, outcome, request, startedAt, missing)
++    Log.info(string.format("create_mask_batch %s: %d created, %d failed, %d not attempted (%d ids not found)",
++        typeName, counts[STATUS_CREATED], counts[STATUS_FAILED], counts[STATUS_NOT_ATTEMPTED], #missing))
++    return response
++end
++
++function MaskBatchHandler.createMaskBatch(args, context)
++    if running then
++        error(TOOL_NAME .. " is already running; wait for it to finish, then call again")
++    end
++    running = true
++    local ok, result = LrTasks.pcall(runBatch, args, context)
++    running = false
++    if not ok then error(result, 0) end
++    return result
++end
++
++return MaskBatchHandler
+diff --git a/HandlerMaskCreate.lua b/HandlerMaskCreate.lua
+index 531309f..aa41603 100644
+--- a/HandlerMaskCreate.lua
++++ b/HandlerMaskCreate.lua
+@@ -1,367 +1,499 @@
+-local LrApplication = import 'LrApplication'
+-local LrDevelopController = import 'LrDevelopController'
+-local LrTasks = import 'LrTasks'
+-
+-local DevelopSession = require 'DevelopSession'
+-local Log = require 'Log'
+-local MaskTypes = require 'MaskTypes'
+-local PhotoLookup = require 'PhotoLookup'
+-
+-local MaskCreateHandler = {}
+-
+-local TWO_DECIMAL_ROUNDING_TOLERANCE = 0.01
+-local WHOLE_NUMBER_ROUNDING_TOLERANCE = 0.5
+-local WRITE_CONFIRM_TIMEOUT_SECONDS = 2
+-
+-local ADJUSTMENTS = {
+-    { name = "exposure", param = "local_Exposure", min = -4, max = 4, tolerance = TWO_DECIMAL_ROUNDING_TOLERANCE },
+-    { name = "contrast", param = "local_Contrast", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "highlights", param = "local_Highlights", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "shadows", param = "local_Shadows", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "whites", param = "local_Whites", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "blacks", param = "local_Blacks", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "texture", param = "local_Texture", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "clarity", param = "local_Clarity", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "dehaze", param = "local_Dehaze", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "temperature", param = "local_Temperature", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "tint", param = "local_Tint", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "saturation", param = "local_Saturation", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "sharpness", param = "local_Sharpness", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-    { name = "noise", param = "local_LuminanceNoise", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
+-}
+-
+-local ADJUSTMENT_BY_NAME = {}
+-local ADJUSTMENT_NAMES = {}
+-for _, adjustment in ipairs(ADJUSTMENTS) do
+-    ADJUSTMENT_BY_NAME[adjustment.name] = adjustment
+-    ADJUSTMENT_NAMES[#ADJUSTMENT_NAMES + 1] = adjustment.name
+-end
+-
+-local REQUIRED_API_FUNCTIONS = { "createNewMask", "deleteMask", "selectMask", "selectTool", "setValue" }
+-local MASK_API_MINIMUM_VERSION = "Lightroom Classic 11"
+-
+-local MASK_READ_TIMEOUT_SECONDS = 5
+-local AI_DETECTION_TIMEOUT_SECONDS = 30
+-local MASK_STABLE_POLLS = 10
+-local HISTORY_GROUPING_SECONDS = 10
+-local DEFAULT_TRACKING_DELAY_SECONDS = 2
+-local DEFAULT_GROUPING_THRESHOLD_SECONDS = 0.5
+-local MASKING_TOOL = "masking"
+-local NOTHING_FOUND_PREFIX = "Lightroom found no "
+-
+-local function requirePhotoId(value)
+-    if type(value) == "number" then return tostring(value) end
+-    if type(value) ~= "string" or value == "" then
+-        error("photo_id is required")
+-    end
+-    return value
+-end
+-
+-local function formatNumber(value)
+-    return string.format("%g", value)
+-end
+-
+-local function validateAdjustments(adjustments)
+-    if adjustments == nil then return {} end
+-    if type(adjustments) ~= "table" then
+-        error("adjustments must be an object of slider names to numbers")
+-    end
+-    local values = {}
+-    for key, value in pairs(adjustments) do
+-        local adjustment = type(key) == "string" and ADJUSTMENT_BY_NAME[key] or nil
+-        if not adjustment then
+-            error("Unknown adjustment " .. tostring(key) .. "; valid sliders: "
+-                .. table.concat(ADJUSTMENT_NAMES, ", "))
+-        end
+-        if type(value) ~= "number" or value ~= value then
+-            error(adjustment.name .. " must be a number between "
+-                .. formatNumber(adjustment.min) .. " and " .. formatNumber(adjustment.max))
+-        end
+-        if value < adjustment.min or value > adjustment.max then
+-            error(adjustment.name .. " must be between " .. formatNumber(adjustment.min)
+-                .. " and " .. formatNumber(adjustment.max) .. " (got " .. formatNumber(value) .. ")")
+-        end
+-        values[adjustment.name] = value
+-    end
+-    return values
+-end
+-
+-local function requireCreateApi(toolName)
+-    toolName = toolName or "create_mask"
+-    DevelopSession.requireMaskApi(toolName)
+-    for _, name in ipairs(REQUIRED_API_FUNCTIONS) do
+-        if type(LrDevelopController[name]) ~= "function" then
+-            error(toolName .. " needs " .. MASK_API_MINIMUM_VERSION .. " or later")
+-        end
+-    end
+-end
+-
+-local function idString(value)
+-    if type(value) == "string" and value ~= "" then return value end
+-    return nil
+-end
+-
+-local function scalarOrNil(value)
+-    local valueType = type(value)
+-    if valueType == "string" or valueType == "number" or valueType == "boolean" then return value end
+-    return nil
+-end
+-
+-local function readMasksOrNil()
+-    local ok, result = LrTasks.pcall(LrDevelopController.getAllMasks)
+-    if not ok then return nil end
+-    if type(result) ~= "table" then return {} end
+-    return result
+-end
+-
+-local function toolsOf(mask)
+-    local tools = type(mask) == "table" and mask.Tools
+-    if type(tools) ~= "table" then return {} end
+-    return tools
+-end
+-
+-local function idSet(masks)
+-    local ids = {}
+-    for _, mask in ipairs(masks) do
+-        local id = type(mask) == "table" and idString(mask.ID)
+-        if id then ids[id] = true end
+-    end
+-    return ids
+-end
+-
+-local function masksNotIn(masks, knownIds)
+-    local fresh = {}
+-    for _, mask in ipairs(masks) do
+-        local id = type(mask) == "table" and idString(mask.ID)
+-        if id and not knownIds[id] then fresh[#fresh + 1] = mask end
+-    end
+-    return fresh
+-end
+-
+-local function maskCountInSettings(catalog, photo)
+-    local count = 0
+-    catalog:withReadAccessDo(function()
+-        local settings = photo:getDevelopSettings()
+-        local groups = type(settings) == "table" and settings.MaskGroupBasedCorrections
+-        if type(groups) == "table" then count = #groups end
+-    end)
+-    return count
+-end
+-
+-local function readMasksBeforeCreating(catalog, photo, photoId)
+-    local expectedCount = maskCountInSettings(catalog, photo)
+-    local masks
+-    local ready = DevelopSession.waitFor(function()
+-        masks = readMasksOrNil()
+-        return masks ~= nil and (#masks > 0 or expectedCount == 0)
+-    end, MASK_READ_TIMEOUT_SECONDS)
+-    if not ready then
+-        error("Lightroom could not read the existing masks of photo " .. photoId
+-            .. "; no mask was created")
+-    end
+-    return masks
+-end
+-
+-local function awaitNewMask(knownIds)
+-    local fresh, stablePolls = {}, 0
+-    local settled = DevelopSession.waitFor(function()
+-        local masks = readMasksOrNil()
+-        fresh = masks and masksNotIn(masks, knownIds) or {}
+-        if #fresh == 1 and #toolsOf(fresh[1]) > 0 then
+-            stablePolls = stablePolls + 1
+-        else
+-            stablePolls = 0
+-        end
+-        return stablePolls >= MASK_STABLE_POLLS
+-    end, AI_DETECTION_TIMEOUT_SECONDS)
+-    return settled and fresh[1] or nil
+-end
+-
+-local function removeNewMasks(knownIds)
+-    local masks = readMasksOrNil()
+-    if not masks then return {} end
+-    local leftovers = {}
+-    for _, mask in ipairs(masksNotIn(masks, knownIds)) do
+-        local removed = LrTasks.pcall(LrDevelopController.deleteMask, mask.ID)
+-        if not removed then leftovers[#leftovers + 1] = mask.ID end
+-    end
+-    return leftovers
+-end
+-
+-local function describeFailure(typeName, photoId, knownIds)
+-    local masks = readMasksOrNil() or {}
+-    local fresh = masksNotIn(masks, knownIds)
+-    if #fresh > 1 then
+-        return string.format("Lightroom added %d masks while creating the %s mask on photo %s",
+-            #fresh, typeName, photoId)
+-    end
+-    if #fresh == 1 then
+-        return string.format("Lightroom created an empty %s mask on photo %s", typeName, photoId)
+-    end
+-    return string.format(NOTHING_FOUND_PREFIX .. "%s to select on photo %s; Lightroom shows an alert such as"
+-        .. " \"No %s detected\" for this, so click OK in Lightroom before the next Develop call",
+-        typeName, photoId, typeName)
+-end
+-
+-local function setHistoryGrouping(seconds, trackingSeconds)
+-    LrTasks.pcall(LrDevelopController.setTrackingDelay, trackingSeconds)
+-    LrTasks.pcall(LrDevelopController.setMultipleAdjustmentThreshold, seconds)
+-end
+-
+-local function writeNeutralAdjustments(maskId, values)
+-    LrDevelopController.selectMask(maskId)
+-    setHistoryGrouping(HISTORY_GROUPING_SECONDS, HISTORY_GROUPING_SECONDS)
+-    local ok, err = LrTasks.pcall(function()
+-        for _, adjustment in ipairs(ADJUSTMENTS) do
+-            LrDevelopController.setValue(adjustment.param, values[adjustment.name] or 0)
+-        end
+-    end)
+-    LrTasks.pcall(LrDevelopController.stopTracking, true)
+-    setHistoryGrouping(DEFAULT_GROUPING_THRESHOLD_SECONDS, DEFAULT_TRACKING_DELAY_SECONDS)
+-    if not ok then error(err, 0) end
+-end
+-
+-local function confirmAdjustments(values)
+-    for _, adjustment in ipairs(ADJUSTMENTS) do
+-        local wanted = values[adjustment.name]
+-        if wanted ~= nil then
+-            local function readsWanted()
+-                local ok, actual = LrTasks.pcall(LrDevelopController.getValue, adjustment.param)
+-                return ok and type(actual) == "number" and math.abs(actual - wanted) <= adjustment.tolerance
+-            end
+-            if not DevelopSession.waitFor(readsWanted, WRITE_CONFIRM_TIMEOUT_SECONDS) then
+-                local ok, actual = LrTasks.pcall(LrDevelopController.getValue, adjustment.param)
+-                error(string.format("Lightroom did not keep %s %s (reads %s)", adjustment.name,
+-                    formatNumber(wanted), ok and type(actual) == "number" and formatNumber(actual) or "nothing"), 0)
+-            end
+-        end
+-    end
+-end
+-
+-local function currentToolOrNil()
+-    if type(LrDevelopController.getSelectedTool) ~= "function" then return nil end
+-    local ok, tool = LrTasks.pcall(LrDevelopController.getSelectedTool)
+-    if ok and type(tool) == "string" then return tool end
+-    return nil
+-end
+-
+-local function restoreTool(previousTool)
+-    if previousTool and previousTool ~= MASKING_TOOL then
+-        LrTasks.pcall(LrDevelopController.selectTool, previousTool)
+-    end
+-end
+-
+-local function normalizeMask(mask)
+-    local tools = {}
+-    for _, tool in ipairs(toolsOf(mask)) do
+-        tools[#tools + 1] = {
+-            id = idString(tool.ID),
+-            type = scalarOrNil(tool.Type),
+-            subtype = scalarOrNil(tool.Subtype),
+-            inverted = tool.Inverted == true,
+-        }
+-    end
+-    return {
+-        id = idString(mask.ID),
+-        name = scalarOrNil(mask.Name),
+-        hidden = mask.Hidden == true,
+-        tools = tools,
+-    }
+-end
+-
+-local function findMask(masks, id)
+-    for _, mask in ipairs(masks or {}) do
+-        if type(mask) == "table" and mask.ID == id then return mask end
+-    end
+-    return nil
+-end
+-
+-local function createInDevelop(catalog, photo, photoId, typeName, spec, values)
+-    local existing = readMasksBeforeCreating(catalog, photo, photoId)
+-    local knownIds = idSet(existing)
+-    local previousTool = currentToolOrNil()
+-    LrDevelopController.selectTool(MASKING_TOOL)
+-
+-    local created
+-    local ok, err = LrTasks.pcall(function()
+-        LrDevelopController.createNewMask(spec.toolType, spec.subtype)
+-        created = awaitNewMask(knownIds)
+-        if not created then error(describeFailure(typeName, photoId, knownIds), 0) end
+-        writeNeutralAdjustments(created.ID, values)
+-        confirmAdjustments(values)
+-    end)
+-
+-    if not ok then
+-        local failure = tostring(err)
+-        local leftovers = removeNewMasks(knownIds)
+-        restoreTool(previousTool)
+-        if #leftovers > 0 then
+-            failure = failure .. "; could not remove the new mask " .. table.concat(leftovers, ", ")
+-        end
+-        error(failure, 0)
+-    end
+-    restoreTool(previousTool)
+-
+-    local after = readMasksOrNil()
+-    for id in pairs(knownIds) do
+-        if after and not findMask(after, id) then
+-            Log.warn(string.format("create_mask: mask %s on photo %s is missing after creating %s",
+-                id, photoId, created.ID))
+-        end
+-    end
+-    return findMask(after, created.ID) or created
+-end
+-
+-MaskCreateHandler.requireMaskType = MaskTypes.require
+-MaskCreateHandler.validateAdjustments = validateAdjustments
+-MaskCreateHandler.requireCreateApi = requireCreateApi
+-MaskCreateHandler.createInDevelop = createInDevelop
+-MaskCreateHandler.normalizeMask = normalizeMask
+-
+-function MaskCreateHandler.isNothingFoundFailure(message)
+-    return type(message) == "string" and message:find(NOTHING_FOUND_PREFIX, 1, true) ~= nil
+-end
+-
+-function MaskCreateHandler.createMask(args)
+-    local people = args.type == "people"
+-    local landscape = args.type == "landscape"
+-    if args.parts ~= nil and not people then error("parts requires type people") end
+-    if args.categories ~= nil and not landscape then error("categories requires type landscape") end
+-    if people or landscape then
+-        if args.adjustments ~= nil then
+-            error("adjustments is not supported for people or landscape; use set_mask_adjustments afterwards")
+-        end
+-        return (require 'HandlerAiMasks').createMask(args)
+-    end
+-    local photoId = requirePhotoId(args.photo_id)
+-    local typeName, spec = MaskTypes.require(args.type)
+-    local values = validateAdjustments(args.adjustments)
+-    requireCreateApi()
+-
+-    local catalog = LrApplication.activeCatalog()
+-    local photo = PhotoLookup.resolveOne(catalog, photoId)
+-    if not photo then
+-        error("Photo not found: " .. photoId)
+-    end
+-
+-    local created = DevelopSession.withPhoto("create_mask", catalog, photo, function()
+-        return createInDevelop(catalog, photo, photoId, typeName, spec, values)
+-    end)
+-
+-    local mask = normalizeMask(created)
+-    Log.info(string.format("Created %s mask %s on photo %s", typeName, tostring(mask.id), photoId))
+-
+-    local result = {
+-        success = true,
+-        photo_id = photoId,
+-        type = typeName,
+-        mask_id = mask.id,
+-        mask = mask,
+-    }
+-    if next(values) then
+-        result.adjustments = values
+-    end
+-    return result
+-end
+-
+-return MaskCreateHandler
++local LrApplication = import 'LrApplication'
++local LrApplicationView = import 'LrApplicationView'
++local LrDevelopController = import 'LrDevelopController'
++local LrTasks = import 'LrTasks'
++
++local DevelopSession = require 'DevelopSession'
++local Log = require 'Log'
++local MaskTypes = require 'MaskTypes'
++local PhotoLookup = require 'PhotoLookup'
++
++local MaskCreateHandler = {}
++
++local TWO_DECIMAL_ROUNDING_TOLERANCE = 0.01
++local WHOLE_NUMBER_ROUNDING_TOLERANCE = 0.5
++local WRITE_CONFIRM_TIMEOUT_SECONDS = 2
++
++local ADJUSTMENTS = {
++    { name = "exposure", param = "local_Exposure", min = -4, max = 4, tolerance = TWO_DECIMAL_ROUNDING_TOLERANCE },
++    { name = "contrast", param = "local_Contrast", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "highlights", param = "local_Highlights", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "shadows", param = "local_Shadows", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "whites", param = "local_Whites", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "blacks", param = "local_Blacks", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "texture", param = "local_Texture", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "clarity", param = "local_Clarity", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "dehaze", param = "local_Dehaze", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "temperature", param = "local_Temperature", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "tint", param = "local_Tint", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "saturation", param = "local_Saturation", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "sharpness", param = "local_Sharpness", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++    { name = "noise", param = "local_LuminanceNoise", min = -100, max = 100, tolerance = WHOLE_NUMBER_ROUNDING_TOLERANCE },
++}
++
++local ADJUSTMENT_BY_NAME = {}
++local ADJUSTMENT_NAMES = {}
++for _, adjustment in ipairs(ADJUSTMENTS) do
++    ADJUSTMENT_BY_NAME[adjustment.name] = adjustment
++    ADJUSTMENT_NAMES[#ADJUSTMENT_NAMES + 1] = adjustment.name
++end
++
++local REQUIRED_API_FUNCTIONS = { "createNewMask", "getSelectedMask", "selectMask", "selectTool", "setValue" }
++local MASK_API_MINIMUM_VERSION = "Lightroom Classic 11"
++
++local MASK_READ_TIMEOUT_SECONDS = 5
++local AI_DETECTION_TIMEOUT_SECONDS = 30
++local MASK_STABLE_POLLS = 10
++local HISTORY_GROUPING_SECONDS = 10
++local DEFAULT_TRACKING_DELAY_SECONDS = 2
++local DEFAULT_GROUPING_THRESHOLD_SECONDS = 0.5
++local MASKING_TOOL = "masking"
++local NOTHING_FOUND_PREFIX = "Lightroom found no "
++local UNKNOWN_STATE = "MASK_CREATE_STATE_UNKNOWN"
++-- A timed out SDK request can finish later. Do not accept another create for
++-- this catalog/photo in this plugin instance until a human reconciles it.
++local quarantined = setmetatable({}, { __mode = "k" })
++
++local function requirePhotoId(value)
++    if type(value) == "number" then return tostring(value) end
++    if type(value) ~= "string" or value == "" then
++        error("photo_id is required")
++    end
++    return value
++end
++
++local function formatNumber(value)
++    return string.format("%g", value)
++end
++
++local function validateAdjustments(adjustments)
++    if adjustments == nil then return {} end
++    if type(adjustments) ~= "table" then
++        error("adjustments must be an object of slider names to numbers")
++    end
++    local values = {}
++    for key, value in pairs(adjustments) do
++        local adjustment = type(key) == "string" and ADJUSTMENT_BY_NAME[key] or nil
++        if not adjustment then
++            error("Unknown adjustment " .. tostring(key) .. "; valid sliders: "
++                .. table.concat(ADJUSTMENT_NAMES, ", "))
++        end
++        if type(value) ~= "number" or value ~= value then
++            error(adjustment.name .. " must be a number between "
++                .. formatNumber(adjustment.min) .. " and " .. formatNumber(adjustment.max))
++        end
++        if value < adjustment.min or value > adjustment.max then
++            error(adjustment.name .. " must be between " .. formatNumber(adjustment.min)
++                .. " and " .. formatNumber(adjustment.max) .. " (got " .. formatNumber(value) .. ")")
++        end
++        values[adjustment.name] = value
++    end
++    return values
++end
++
++local function requireCreateApi(toolName)
++    toolName = toolName or "create_mask"
++    DevelopSession.requireMaskApi(toolName)
++    for _, name in ipairs(REQUIRED_API_FUNCTIONS) do
++        if type(LrDevelopController[name]) ~= "function" then
++            error(toolName .. " needs " .. MASK_API_MINIMUM_VERSION .. " or later")
++        end
++    end
++end
++
++local function idString(value)
++    if type(value) == "string" and value ~= "" then return value end
++    return nil
++end
++
++local function scalarOrNil(value)
++    local valueType = type(value)
++    if valueType == "string" or valueType == "number" or valueType == "boolean" then return value end
++    return nil
++end
++
++local function readMasksOrNil()
++    local ok, result = LrTasks.pcall(LrDevelopController.getAllMasks)
++    if not ok then return nil end
++    if type(result) ~= "table" then return nil end
++    return result
++end
++
++local function toolsOf(mask)
++    local tools = type(mask) == "table" and mask.Tools
++    if type(tools) ~= "table" then return {} end
++    return tools
++end
++
++local function inventory(masks)
++    local ids = {}
++    for _, mask in pairs(masks) do
++        local id = type(mask) == "table" and idString(mask.ID)
++        if not id or ids[id] then error("invalid or duplicate mask ID", 0) end
++        local structure = { Name = mask.Name, Hidden = mask.Hidden, Tools = {} }
++        for i, tool in ipairs(toolsOf(mask)) do
++            structure.Tools[i] = { ID = tool.ID, Type = tool.Type, Subtype = tool.Subtype,
++                Hidden = tool.Hidden, Inverted = tool.Inverted }
++        end
++        ids[id] = structure
++    end
++    return ids
++end
++
++local function same(a, b)
++    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
++    for k, v in pairs(a) do if not same(v, b[k]) then return false end end
++    for k in pairs(b) do if a[k] == nil then return false end end
++    return true
++end
++
++local function clone(value)
++    if type(value) ~= "table" then return value end
++    local copy = {}
++    for k, v in pairs(value) do copy[k] = clone(v) end
++    return copy
++end
++
++local function readSettings(catalog, photo)
++    local settings
++    catalog:withReadAccessDo(function()
++        local current = photo:getDevelopSettings()
++        if type(current) ~= "table" then error("develop settings unavailable", 0) end
++        settings = clone(current)
++    end)
++    return settings
++end
++
++local function checkSettings(baseline, current, candidateId)
++    for key, val in pairs(baseline) do
++        if key ~= "MaskGroupBasedCorrections" and not same(val, current[key]) then
++            error("global develop settings changed", 0)
++        end
++    end
++    for key in pairs(current) do
++        if key ~= "MaskGroupBasedCorrections" and baseline[key] == nil then
++            error("global develop settings changed", 0)
++        end
++    end
++    local currentExisting = {}
++    for _, group in ipairs(current.MaskGroupBasedCorrections or {}) do
++        if not candidateId or group.CorrectionID ~= candidateId then
++            currentExisting[#currentExisting + 1] = group
++        end
++    end
++    if not same(baseline.MaskGroupBasedCorrections or {}, currentExisting) then
++        error("saved mask baseline changed", 0)
++    end
++end
++
++local function masksNotIn(masks, knownIds)
++    local fresh = {}
++    for _, mask in pairs(masks) do
++        local id = type(mask) == "table" and idString(mask.ID)
++        if id and not knownIds[id] then fresh[#fresh + 1] = mask end
++    end
++    return fresh
++end
++
++local function readMasksBeforeCreating(scope, expectedCount, photoId)
++    local masks
++    local ready = DevelopSession.waitFor(function()
++        scope()
++        masks = readMasksOrNil()
++        scope()
++        return masks ~= nil and #masks == expectedCount
++    end, MASK_READ_TIMEOUT_SECONDS)
++    if not ready then
++        error("Lightroom could not read the existing masks of photo " .. photoId
++            .. "; no mask was created")
++    end
++    return masks
++end
++
++local function assertBaseline(baseline, current)
++    for id, mask in pairs(baseline) do
++        if not same(mask, current[id]) then error("existing mask changed: " .. id, 0) end
++    end
++end
++
++local function awaitNewMask(scope, knownIds, spec, sdkId)
++    local fresh, stablePolls, previousId, previousStructure = {}, 0, nil, nil
++    local observed = false
++    local settled = DevelopSession.waitFor(function()
++        scope()
++        local masks = readMasksOrNil()
++        scope()
++        local ids = masks and inventory(masks)
++        if ids then assertBaseline(knownIds, ids) end
++        fresh = masks and masksNotIn(masks, knownIds) or {}
++        if #fresh > 0 then observed = true end
++        if #fresh > 1 then error("multiple new masks observed", 0) end
++        local candidate = fresh[1]
++        local components = toolsOf(candidate)
++        if #components > 0 then
++            local component = components[1]
++            local subtype = component.Subtype
++            if #components ~= 1 or component.Type ~= spec.toolType or
++                (subtype ~= spec.subtype and not (spec.subtype == "background" and subtype == "object")) then
++                error("new mask does not match requested AI component", 0)
++            end
++            if sdkId and candidate.ID ~= sdkId then error("SDK mask ID does not match inventory", 0) end
++            if LrDevelopController.getSelectedMask() ~= candidate.ID then
++                error("new mask is not the active SDK mask", 0)
++            end
++            local structure = ids[candidate.ID]
++            stablePolls = candidate.ID == previousId and same(previousStructure, structure) and stablePolls + 1 or 1
++            previousId, previousStructure = candidate.ID, structure
++        else
++            stablePolls = 0
++        end
++        return stablePolls >= MASK_STABLE_POLLS
++    end, AI_DETECTION_TIMEOUT_SECONDS)
++    return settled and fresh[1] or nil, observed
++end
++
++local function describeDifference(scope, knownIds)
++    local ok, result = LrTasks.pcall(function()
++        scope()
++        local masks = readMasksOrNil()
++        scope()
++        if not masks then error("mask inventory unavailable", 0) end
++        local current = inventory(masks)
++        local added, missing, changed = {}, {}, {}
++        for id in pairs(current) do
++            if not knownIds[id] then added[#added + 1] = id end
++        end
++        for id, mask in pairs(knownIds) do
++            if not current[id] then missing[#missing + 1] = id
++            elseif not same(current[id], mask) then changed[#changed + 1] = id end
++        end
++        table.sort(added)
++        table.sort(missing)
++        table.sort(changed)
++        return string.format("observed IDs: added=[%s], missing=[%s], changed=[%s]",
++            table.concat(added, ","), table.concat(missing, ","), table.concat(changed, ","))
++    end)
++    if not ok then
++        return "mask difference unavailable: " .. tostring(result)
++    end
++    return result
++end
++
++local function setHistoryGrouping(seconds, trackingSeconds)
++    LrTasks.pcall(LrDevelopController.setTrackingDelay, trackingSeconds)
++    LrTasks.pcall(LrDevelopController.setMultipleAdjustmentThreshold, seconds)
++end
++
++local function writeNeutralAdjustments(maskId, values, verify)
++    verify()
++    LrDevelopController.selectMask(maskId)
++    setHistoryGrouping(HISTORY_GROUPING_SECONDS, HISTORY_GROUPING_SECONDS)
++    local ok, err = LrTasks.pcall(function()
++        for _, adjustment in ipairs(ADJUSTMENTS) do
++            verify()
++            LrDevelopController.setValue(adjustment.param, values[adjustment.name] or 0)
++        end
++    end)
++    LrTasks.pcall(LrDevelopController.stopTracking, true)
++    setHistoryGrouping(DEFAULT_GROUPING_THRESHOLD_SECONDS, DEFAULT_TRACKING_DELAY_SECONDS)
++    if not ok then error(err, 0) end
++end
++
++local function confirmAdjustments(values, verify)
++    for _, adjustment in ipairs(ADJUSTMENTS) do
++        local wanted = values[adjustment.name]
++        if wanted ~= nil then
++            local function readsWanted()
++                verify()
++                local ok, actual = LrTasks.pcall(LrDevelopController.getValue, adjustment.param)
++                return ok and type(actual) == "number" and math.abs(actual - wanted) <= adjustment.tolerance
++            end
++            if not DevelopSession.waitFor(readsWanted, WRITE_CONFIRM_TIMEOUT_SECONDS) then
++                local ok, actual = LrTasks.pcall(LrDevelopController.getValue, adjustment.param)
++                error(string.format("Lightroom did not keep %s %s (reads %s)", adjustment.name,
++                    formatNumber(wanted), ok and type(actual) == "number" and formatNumber(actual) or "nothing"), 0)
++            end
++        end
++    end
++end
++
++local function currentToolOrNil()
++    if type(LrDevelopController.getSelectedTool) ~= "function" then return nil end
++    local ok, tool = LrTasks.pcall(LrDevelopController.getSelectedTool)
++    if ok and type(tool) == "string" then return tool end
++    return nil
++end
++
++local function restoreTool(previousTool)
++    if previousTool and previousTool ~= MASKING_TOOL then
++        LrTasks.pcall(LrDevelopController.selectTool, previousTool)
++    end
++end
++
++local function normalizeMask(mask)
++    local tools = {}
++    for _, tool in ipairs(toolsOf(mask)) do
++        tools[#tools + 1] = {
++            id = idString(tool.ID),
++            type = scalarOrNil(tool.Type),
++            subtype = scalarOrNil(tool.Subtype),
++            inverted = tool.Inverted == true,
++        }
++    end
++    return {
++        id = idString(mask.ID),
++        name = scalarOrNil(mask.Name),
++        hidden = mask.Hidden == true,
++        tools = tools,
++    }
++end
++
++local function createInDevelop(catalog, photo, photoId, typeName, spec, values)
++    local key = tostring(photo.localIdentifier)
++    local fences = quarantined[catalog] or {}
++    quarantined[catalog] = fences
++    if fences[key] then error(UNKNOWN_STATE .. ": earlier operation " .. fences[key]
++        .. " requires manual reconciliation; no create attempted", 0) end
++    local function scope()
++        if LrApplication.activeCatalog() ~= catalog or catalog:getTargetPhoto() ~= photo then
++            error("target photo or Catalog changed", 0)
++        end
++        if LrApplicationView.getCurrentModuleName() ~= "develop" then
++            error("Lightroom left the Develop module", 0)
++        end
++    end
++    scope()
++    local baseline = readSettings(catalog, photo)
++    local existing = readMasksBeforeCreating(scope, #(baseline.MaskGroupBasedCorrections or {}), photoId)
++    local knownIds = inventory(existing)
++    local previousTool = currentToolOrNil()
++    LrDevelopController.selectTool(MASKING_TOOL)
++
++    local operationId = (import 'LrUUID').generateUUID()
++    local attempted, noDetection, created
++    local ok, err = LrTasks.pcall(function()
++        checkSettings(baseline, readSettings(catalog, photo))
++        scope()
++        local before = readMasksOrNil()
++        scope()
++        if not before or not same(knownIds, inventory(before)) then error("mask baseline changed", 0) end
++        attempted = true
++        local sdkResult = LrDevelopController.createNewMask(spec.toolType, spec.subtype)
++        if sdkResult == false then error("SDK refused to create the mask", 0) end
++        local observed
++        created, observed = awaitNewMask(scope, knownIds, spec, idString(sdkResult))
++        if not created then
++            noDetection = not observed
++            error("AI detection did not finish with a stable mask before timeout", 0)
++        end
++        local createdStructure = inventory({ created })[created.ID]
++        local function verify()
++            scope()
++            if LrDevelopController.getSelectedMask() ~= created.ID then error("selected mask changed", 0) end
++            scope()
++        end
++        local function verifyInventory()
++            verify()
++            local masks = readMasksOrNil()
++            verify()
++            if not masks then error("mask inventory unavailable", 0) end
++            local current = inventory(masks)
++            assertBaseline(knownIds, current)
++            local fresh = masksNotIn(masks, knownIds)
++            if #fresh ~= 1 or fresh[1].ID ~= created.ID
++                or not same(current[created.ID], createdStructure) then
++                error("new mask inventory changed before confirmation", 0)
++            end
++            return fresh[1]
++        end
++        checkSettings(baseline, readSettings(catalog, photo), created.ID)
++        verifyInventory()
++        writeNeutralAdjustments(created.ID, values, verify)
++        confirmAdjustments(values, verify)
++        checkSettings(baseline, readSettings(catalog, photo), created.ID)
++        created = verifyInventory()
++    end)
++
++    local sameScope = LrTasks.pcall(scope)
++    if not ok then
++        if not attempted then
++            if sameScope then restoreTool(previousTool) end
++            error(err, 0)
++        end
++        fences[key] = operationId
++        local difference = describeDifference(scope, knownIds)
++        local prefix = UNKNOWN_STATE
++        if noDetection and difference == "observed IDs: added=[], missing=[], changed=[]" then
++            prefix = NOTHING_FOUND_PREFIX .. typeName
++                .. " to select on photo " .. key .. "; no new mask observed before timeout; click OK in Lightroom if alerted"
++        end
++        local failure = string.format("%s; operation=%s photo=%s; %s; %s; preserved all masks, do not retry",
++            prefix, operationId, key, tostring(err), difference)
++        Log.warn(failure)
++        if sameScope then restoreTool(previousTool) end
++        error(failure, 0)
++    end
++    if sameScope then restoreTool(previousTool) end
++    return created, operationId
++end
++
++MaskCreateHandler.requireMaskType = MaskTypes.require
++MaskCreateHandler.validateAdjustments = validateAdjustments
++MaskCreateHandler.requireCreateApi = requireCreateApi
++MaskCreateHandler.createInDevelop = createInDevelop
++MaskCreateHandler.normalizeMask = normalizeMask
++
++function MaskCreateHandler.isNothingFoundFailure(message)
++    return type(message) == "string" and message:find(NOTHING_FOUND_PREFIX, 1, true) ~= nil
++end
++
++function MaskCreateHandler.isUnknownStateFailure(message)
++    return type(message) == "string" and message:find(UNKNOWN_STATE, 1, true) ~= nil
++end
++
++function MaskCreateHandler.createMask(args)
++    local people = args.type == "people"
++    local landscape = args.type == "landscape"
++    if args.parts ~= nil and not people then error("parts requires type people") end
++    if args.categories ~= nil and not landscape then error("categories requires type landscape") end
++    if people or landscape then
++        if args.adjustments ~= nil then
++            error("adjustments is not supported for people or landscape; use set_mask_adjustments afterwards")
++        end
++        return (require 'HandlerAiMasks').createMask(args)
++    end
++    local photoId = requirePhotoId(args.photo_id)
++    local typeName, spec = MaskTypes.require(args.type)
++    local values = validateAdjustments(args.adjustments)
++    requireCreateApi()
++
++    local catalog = LrApplication.activeCatalog()
++    local photo = PhotoLookup.resolveOne(catalog, photoId)
++    if not photo then
++        error("Photo not found: " .. photoId)
++    end
++
++    local outcome = DevelopSession.withPhoto("create_mask", catalog, photo, function()
++        local created, operationId = createInDevelop(catalog, photo, photoId, typeName, spec, values)
++        return { mask = created, operationId = operationId }
++    end)
++
++    local mask, operationId = normalizeMask(outcome.mask), outcome.operationId
++    Log.info(string.format("Created %s mask %s on photo %s; operation=%s",
++        typeName, tostring(mask.id), photoId, tostring(operationId)))
++
++    local result = {
++        success = true,
++        photo_id = photoId,
++        type = typeName,
++        mask_id = mask.id,
++        operation_id = operationId,
++        mask = mask,
++    }
++    if next(values) then
++        result.adjustments = values
++    end
++    return result
++end
++
++return MaskCreateHandler
+diff --git a/HandlerSnapshots.lua b/HandlerSnapshots.lua
+index 6bb82bf..33fe240 100644
+--- a/HandlerSnapshots.lua
++++ b/HandlerSnapshots.lua
+@@ -1,97 +1,110 @@
+-local LrApplication = import 'LrApplication'
+-local PhotoLookup = require 'PhotoLookup'
+-local DevelopSession = require 'DevelopSession'
+-
+-local Handler = {}
+-
+-local function nonempty(value, name)
+-    if type(value) ~= 'string' or not value:find('%S') then
+-        error(name .. ' must be a non-empty string')
+-    end
+-    return value
+-end
+-
+-local function resolve(args)
+-    local id = args.photo_id
+-    if type(id) == 'number' then id = tostring(id) end
+-    nonempty(id, 'photo_id')
+-    local catalog = LrApplication.activeCatalog()
+-    local photo = PhotoLookup.resolveOne(catalog, id)
+-    if not photo then error('Photo not found: ' .. id) end
+-    return catalog, photo
+-end
+-
+-local function snapshots(photo)
+-    local result = {}
+-    for _, snapshot in ipairs(photo:getDevelopSnapshots() or {}) do
+-        result[#result + 1] = { id = tostring(snapshot.snapshotID), name = snapshot.name }
+-    end
+-    return result
+-end
+-
+-local function find(photo, id)
+-    for _, snapshot in ipairs(photo:getDevelopSnapshots() or {}) do
+-        if tostring(snapshot.snapshotID) == id then return snapshot end
+-    end
+-    error('Snapshot not found on this photo: ' .. id)
+-end
+-
+-function Handler.list(args)
+-    local _, photo = resolve(args)
+-    return { photo_id = args.photo_id, snapshots = snapshots(photo) }
+-end
+-
+-function Handler.create(args)
+-    nonempty(args.name, 'name')
+-    if args.replace ~= nil and type(args.replace) ~= 'boolean' then
+-        error('replace must be a boolean')
+-    end
+-    local catalog, photo = resolve(args)
+-    local created
+-    catalog:withWriteAccessDo('Create Develop Snapshot', function()
+-        if not photo:createDevelopSnapshot(args.name, args.replace == true) then
+-            error('Snapshot name already exists: ' .. args.name)
+-        end
+-    end)
+-    -- Lightroom publishes the new snapshot only after the write gate returns.
+-    for _, snapshot in ipairs(snapshots(photo)) do
+-        if snapshot.name == args.name then created = snapshot break end
+-    end
+-    if not created then error('Created snapshot could not be read back') end
+-    return { success = true, photo_id = args.photo_id, snapshot = created }
+-end
+-
+-function Handler.apply(args)
+-    nonempty(args.snapshot_id, 'snapshot_id')
+-    local catalog, photo = resolve(args)
+-    find(photo, args.snapshot_id)
+-    DevelopSession.withPhoto('apply_develop_snapshot', catalog, photo, function()
+-        catalog:withWriteAccessDo('Apply Develop Snapshot', function()
+-            local snapshot = find(photo, args.snapshot_id)
+-            photo:applyDevelopSnapshot(snapshot.snapshotID)
+-        end)
+-    end)
+-    return { success = true, photo_id = args.photo_id, snapshot_id = args.snapshot_id }
+-end
+-
+-function Handler.delete(args)
+-    nonempty(args.snapshot_id, 'snapshot_id')
+-    local catalog, photo = resolve(args)
+-    find(photo, args.snapshot_id)
+-    DevelopSession.withPhoto('delete_develop_snapshot', catalog, photo, function()
+-        catalog:withWriteAccessDo('Delete Develop Snapshot', function()
+-            local snapshot = find(photo, args.snapshot_id)
+-            photo:deleteDevelopSnapshot(nonempty(snapshot.id_global, 'snapshot id_global'))
+-        end)
+-        local deleted = DevelopSession.waitFor(function()
+-            for _, snapshot in ipairs(snapshots(photo)) do
+-                if snapshot.id == args.snapshot_id then return false end
+-            end
+-            return true
+-        end, 5)
+-        if not deleted then error('Lightroom did not delete snapshot: ' .. args.snapshot_id) end
+-    end)
+-    return { success = true, photo_id = args.photo_id, snapshot_id = args.snapshot_id }
+-end
+-
+-return Handler
++local LrApplication = import 'LrApplication'
++local PhotoLookup = require 'PhotoLookup'
++local DevelopSession = require 'DevelopSession'
++
++local Handler = {}
++
++local function nonempty(value, name)
++    if type(value) ~= 'string' or not value:find('%S') then
++        error(name .. ' must be a non-empty string')
++    end
++    return value
++end
++
++local function resolve(args)
++    local id = args.photo_id
++    if type(id) == 'number' then id = tostring(id) end
++    nonempty(id, 'photo_id')
++    local catalog = LrApplication.activeCatalog()
++    local photo = PhotoLookup.resolveOne(catalog, id)
++    if not photo then error('Photo not found: ' .. id) end
++    return catalog, photo
++end
++
++local function snapshots(photo)
++    local result = {}
++    for _, snapshot in ipairs(photo:getDevelopSnapshots() or {}) do
++        result[#result + 1] = { id = tostring(snapshot.snapshotID), name = snapshot.name }
++    end
++    return result
++end
++
++local function find(photo, id)
++    for _, snapshot in ipairs(photo:getDevelopSnapshots() or {}) do
++        if tostring(snapshot.snapshotID) == id then return snapshot end
++    end
++    error('Snapshot not found on this photo: ' .. id)
++end
++
++-- LrC 12.3 exposes a virtual copy's shared snapshots on its master only.
++-- This is a read source, never a replacement for the caller's write target.
++-- Delete deliberately keeps its original photo-local lookup below.
++local function snapshotSource(photo)
++    if not photo:getRawMetadata('isVirtualCopy') then return photo end
++    local master = photo:getRawMetadata('masterPhoto')
++    if not master or master == photo or master:getRawMetadata('isVirtualCopy') then
++        error('Cannot resolve snapshot master for virtual copy')
++    end
++    return master
++end
++
++function Handler.list(args)
++    local _, photo = resolve(args)
++    return { photo_id = args.photo_id, snapshots = snapshots(snapshotSource(photo)) }
++end
++
++function Handler.create(args)
++    nonempty(args.name, 'name')
++    if args.replace ~= nil and type(args.replace) ~= 'boolean' then
++        error('replace must be a boolean')
++    end
++    local catalog, photo = resolve(args)
++    local source = snapshotSource(photo)
++    local created
++    catalog:withWriteAccessDo('Create Develop Snapshot', function()
++        if not photo:createDevelopSnapshot(args.name, args.replace == true) then
++            error('Snapshot name already exists: ' .. args.name)
++        end
++    end)
++    -- Lightroom publishes the new snapshot only after the write gate returns.
++    for _, snapshot in ipairs(snapshots(source)) do
++        if snapshot.name == args.name then created = snapshot break end
++    end
++    if not created then error('Created snapshot could not be read back') end
++    return { success = true, photo_id = args.photo_id, snapshot = created }
++end
++
++function Handler.apply(args)
++    nonempty(args.snapshot_id, 'snapshot_id')
++    local catalog, photo = resolve(args)
++    find(snapshotSource(photo), args.snapshot_id)
++    DevelopSession.withPhoto('apply_develop_snapshot', catalog, photo, function()
++        catalog:withWriteAccessDo('Apply Develop Snapshot', function()
++            local snapshot = find(snapshotSource(photo), args.snapshot_id)
++            photo:applyDevelopSnapshot(snapshot.snapshotID)
++        end)
++    end)
++    return { success = true, photo_id = args.photo_id, snapshot_id = args.snapshot_id }
++end
++
++function Handler.delete(args)
++    nonempty(args.snapshot_id, 'snapshot_id')
++    local catalog, photo = resolve(args)
++    find(photo, args.snapshot_id)
++    DevelopSession.withPhoto('delete_develop_snapshot', catalog, photo, function()
++        catalog:withWriteAccessDo('Delete Develop Snapshot', function()
++            local snapshot = find(photo, args.snapshot_id)
++            photo:deleteDevelopSnapshot(nonempty(snapshot.id_global, 'snapshot id_global'))
++        end)
++        local deleted = DevelopSession.waitFor(function()
++            for _, snapshot in ipairs(snapshots(photo)) do
++                if snapshot.id == args.snapshot_id then return false end
++            end
++            return true
++        end, 5)
++        if not deleted then error('Lightroom did not delete snapshot: ' .. args.snapshot_id) end
++    end)
++    return { success = true, photo_id = args.photo_id, snapshot_id = args.snapshot_id }
++end
++
++return Handler

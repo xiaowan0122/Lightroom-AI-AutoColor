@@ -1,0 +1,22 @@
+name: Windows regression tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - name: Restore locked dependencies
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1
+      - name: Run automated tests
+        shell: pwsh
+        run: node --test 'tests/*.test.mjs'
+

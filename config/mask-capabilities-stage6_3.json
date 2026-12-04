@@ -1,0 +1,39 @@
+{
+  "stage": "6.3",
+  "lightroom": "12.3",
+  "mcp": "0.27.0",
+  "scope": "verified-test-copy-only",
+  "production_write": false,
+  "types": {
+    "sky": {
+      "compatibility": "PASS",
+      "creation": "PASS",
+      "slider": "PASS",
+      "restoration": "PASS",
+      "visual": "REVIEW",
+      "protection": "PASS",
+      "enabled": false,
+      "production_write": false
+    },
+    "subject": {
+      "compatibility": "PASS",
+      "creation": "PASS",
+      "slider": "PASS",
+      "restoration": "PASS",
+      "visual": "PASS",
+      "protection": "PASS",
+      "enabled": true,
+      "production_write": false
+    },
+    "background": {
+      "compatibility": "PASS",
+      "creation": "PASS",
+      "slider": "PASS",
+      "restoration": "PASS",
+      "visual": "REVIEW",
+      "protection": "SKIP",
+      "enabled": false,
+      "production_write": false
+    }
+  }
+}

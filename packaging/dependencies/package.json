@@ -1,0 +1,5 @@
+{
+  "name": "lightroom-ai-auto-color-runtime",
+  "private": true,
+  "dependencies": { "@mskalski/lightroom-mcp": "0.27.0" }
+}

@@ -1,0 +1,403 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "批量智能调色计划",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "batch_id",
+    "catalog_identity",
+    "photo_ids",
+    "selected_style",
+    "reference_source",
+    "processing_mode",
+    "strength",
+    "groups",
+    "photo_plans",
+    "operation_ids",
+    "snapshot_ids",
+    "task_status",
+    "warnings",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "batch_id": {
+      "$ref": "#/definitions/uuid"
+    },
+    "catalog_identity": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "photo_ids": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/definitions/photoId"
+      }
+    },
+    "selected_style": {
+      "enum": [
+        "natural",
+        "autumn-gold",
+        "warm-cinema",
+        "bright-fresh",
+        "vintage-film",
+        "custom"
+      ]
+    },
+    "reference_source": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "kind",
+        "sha256",
+        "photo_id"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "lightroom-preview",
+            "style-library",
+            "local-jpeg"
+          ]
+        },
+        "sha256": {
+          "$ref": "#/definitions/hex"
+        },
+        "photo_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/photoId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pixel_sha256": { "$ref": "#/definitions/hex" },
+      "develop_sha256": {
+          "$ref": "#/definitions/hex"
+        },
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "processing_mode": {
+      "enum": [
+        "independent",
+        "unified",
+        "reference",
+        "economy"
+      ]
+    },
+    "strength": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "photo_ids",
+          "representative_id",
+          "classification",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^g[1-9]\\d*$"
+          },
+          "photo_ids": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/definitions/photoId"
+            }
+          },
+          "representative_id": {
+            "$ref": "#/definitions/photoId"
+          },
+          "classification": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "photo_plans": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "filename",
+          "format",
+          "identity",
+          "baseline",
+          "masks",
+          "group_id",
+          "targets",
+          "reasons",
+          "preview",
+          "preview_path",
+          "stats",
+          "warnings",
+          "eligible",
+          "style",
+          "visual",
+          "status",
+          "snapshot_id",
+          "readback",
+          "recovery",
+          "operation_id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/definitions/photoId"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "RAW",
+              "JPEG",
+              "OTHER"
+            ]
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/definitions/identity"
+              }
+            ]
+          },
+          "baseline": {
+            "type": "object",
+            "minProperties": 1
+          },
+          "masks": {
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "targets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "reasons": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "preview": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "preview_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stats": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "style": {
+            "type": "string"
+          },
+          "visual": {
+            "enum": [
+              "INDIVIDUAL",
+              "REPRESENTATIVE_ONLY",
+              "REVIEW"
+            ]
+          },
+          "status": {
+            "$ref": "#/definitions/status"
+          },
+          "snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "readback": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "recovery": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "operation_id": {
+            "$ref": "#/definitions/uuid"
+          }
+        }
+      }
+    },
+    "operation_ids": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/uuid"
+      }
+    },
+    "snapshot_ids": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "task_status": {
+      "$ref": "#/definitions/status"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "definitions": {
+    "photoId": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9999999999999
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+    },
+    "hex": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "catalog_path",
+        "copy_id",
+        "master_id",
+        "copy_uuid",
+        "master_uuid",
+        "source_path",
+        "copy_process_version",
+        "master_process_version",
+        "backup_sha256"
+      ],
+      "properties": {
+        "catalog_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "copy_id": {
+          "$ref": "#/definitions/photoId"
+        },
+        "master_id": {
+          "$ref": "#/definitions/photoId"
+        },
+        "copy_uuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "master_uuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "copy_process_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "master_process_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "backup_sha256": {
+          "$ref": "#/definitions/hex"
+        }
+      }
+    },
+    "status": {
+      "enum": [
+        "PENDING",
+        "ANALYZING",
+        "PLANNED",
+        "BACKED_UP",
+        "APPLYING",
+        "VERIFYING",
+        "SUCCESS",
+        "REVIEW",
+        "FAILED",
+        "ROLLED_BACK",
+        "PAUSED",
+        "CANCELLED",
+        "UNKNOWN"
+      ]
+    }
+  }
+}
